@@ -1,0 +1,52 @@
+name: Argus Worker Publish
+
+on:
+  schedule:
+    - cron: "*/10 3-13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run Drive -> Dropbox -> IG /me check without publishing"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: argus-worker-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout worker
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run worker
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SHEET_TAB: ${{ secrets.GOOGLE_SHEET_TAB }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          IG_ACCOUNTS_JSON: ${{ secrets.IG_ACCOUNTS_JSON }}
+          IG_ACCOUNTS_JSON_2: ${{ secrets.IG_ACCOUNTS_JSON_2 }}
+          IG_ACCOUNTS_JSON_3: ${{ secrets.IG_ACCOUNTS_JSON_3 }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python worker.py --dry-run
+          else
+            python worker.py
+          fi
