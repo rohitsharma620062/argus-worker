@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
-import io
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
 import random
+import re
 import tempfile
 import time
 from typing import Any
@@ -34,6 +34,8 @@ QUEUE_HEADERS = [
 UPLOAD_SESSION_THRESHOLD = 100 * 1024 * 1024  # 100 MB
 UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB
 MAX_CONCURRENT_ACCOUNTS = 5
+STALE_LOCK_MINUTES = 20
+_CLAIMED_RE = re.compile(r"Claimed at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) IST")
 
 
 def sanitize_error(exc: Exception | str, secrets: list[str] | None = None) -> str:
@@ -41,7 +43,14 @@ def sanitize_error(exc: Exception | str, secrets: list[str] | None = None) -> st
     for s in secrets or []:
         if s and len(s) >= 4:
             msg = msg.replace(s, "[REDACTED]")
-    return msg[:500]
+    return msg[:300]
+
+
+def public_error_summary(exc: Exception) -> str:
+    """Return a non-sensitive error code/type for public GitHub Actions logs."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP_{exc.response.status_code}"
+    return type(exc).__name__
 
 
 def parse_ist_datetime(value: str) -> datetime | None:
@@ -58,6 +67,13 @@ def parse_ist_datetime(value: str) -> datetime | None:
         return dt.astimezone(IST) if dt.tzinfo else dt.replace(tzinfo=IST)
     except ValueError:
         return None
+
+
+def parse_claim_timestamp(log_text: str) -> datetime | None:
+    match = _CLAIMED_RE.search(log_text or "")
+    if not match:
+        return None
+    return parse_ist_datetime(match.group(1))
 
 
 def select_due_rows(
@@ -330,6 +346,21 @@ class InstagramPublisher:
         resp.raise_for_status()
         return resp.json()
 
+    def list_recent_media(self, acct: dict[str, str], limit: int = 5) -> list[dict[str, Any]]:
+        host = acct.get("api_host") or "graph.instagram.com"
+        ig_user_id = acct["ig_user_id"]
+        resp = self._request_with_retry(
+            "GET",
+            f"https://{host}/v21.0/{ig_user_id}/media",
+            params={
+                "fields": "id,caption,timestamp",
+                "limit": limit,
+                "access_token": acct["access_token"],
+            },
+        )
+        resp.raise_for_status()
+        return list(resp.json().get("data") or [])
+
     def publish_reel(
         self,
         acct: dict[str, str],
@@ -371,7 +402,7 @@ class InstagramPublisher:
             if code == "FINISHED":
                 break
             if code in ("ERROR", "EXPIRED"):
-                raise RuntimeError(f"Instagram container failed with status_code={code}: {body.get('status') or ''}")
+                raise RuntimeError(f"Instagram container failed with status_code={code}")
             time.sleep(poll_interval)
         else:
             raise RuntimeError("Instagram container polling timed out before FINISHED.")
@@ -388,6 +419,60 @@ class InstagramPublisher:
         return media_id
 
 
+def recover_stale_locks(
+    rows: list[dict[str, Any]],
+    google: GoogleBackend,
+    ig: InstagramPublisher,
+    accounts: dict[str, dict[str, str]],
+    secrets: list[str],
+    now_ist: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Recover rows stuck in POSTING for >20 minutes without double-posting."""
+    curr = (now_ist or datetime.now(IST)).astimezone(IST)
+    recovered: list[dict[str, Any]] = []
+    for row in rows:
+        if (row.get("Status") or "").strip().upper() != "POSTING":
+            continue
+        log_text = row.get("Log") or ""
+        claim_dt = parse_claim_timestamp(log_text)
+        if claim_dt is None or (curr - claim_dt) <= timedelta(minutes=STALE_LOCK_MINUTES):
+            continue
+
+        qid = row["Queue_ID"]
+        row_num = int(row["_row_num"])
+        acct_key = row["Account_Key"].strip()
+        acct = accounts.get(acct_key)
+        matched_id = ""
+
+        if acct and acct.get("ig_user_id") and acct.get("access_token"):
+            try:
+                recent = ig.list_recent_media(acct, limit=5)
+                row_caption = (row.get("Caption") or "").strip()
+                for post in recent:
+                    post_dt = parse_ist_datetime(str(post.get("timestamp") or ""))
+                    post_cap = str(post.get("caption") or "").strip()
+                    if post_dt and post_dt >= claim_dt - timedelta(minutes=1) and post_cap == row_caption:
+                        matched_id = str(post.get("id") or "").strip()
+                        break
+            except Exception:
+                matched_id = ""
+
+        if matched_id:
+            google.update_status(row_num, "POSTED", matched_id, "Recovered published post after timeout")
+            row["Status"] = "POSTED"
+            recovered.append({"Queue_ID": qid, "status": "RECOVERED"})
+        elif "retry=1" not in log_text:
+            google.update_status(row_num, "QUEUED", "", "Stale lock recovered; retry=1")
+            row["Status"] = "QUEUED"
+            row["Log"] = "Stale lock recovered; retry=1"
+            recovered.append({"Queue_ID": qid, "status": "REQUEUED"})
+        else:
+            google.update_status(row_num, "FAILED", "", "Timed out twice while POSTING")
+            row["Status"] = "FAILED"
+            recovered.append({"Queue_ID": qid, "status": "FAILED", "error": "StaleLockTimeout"})
+    return recovered
+
+
 def process_row(
     row: dict[str, Any],
     google: GoogleBackend,
@@ -397,18 +482,25 @@ def process_row(
     secrets: list[str],
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    started = time.monotonic()
     qid = row["Queue_ID"]
     row_num = int(row["_row_num"])
     acct_key = row["Account_Key"].strip()
     acct = accounts.get(acct_key)
     if not acct or not acct.get("ig_user_id") or not acct.get("access_token"):
-        err = f"Missing Instagram credentials for Account_Key '{acct_key}'"
         if not dry_run:
-            google.update_status(row_num, "FAILED", "", err)
-        return {"Queue_ID": qid, "status": "FAILED" if not dry_run else "DRY_RUN_FAIL", "error": err}
+            google.update_status(row_num, "FAILED", "", "Missing Instagram credentials for account")
+        return {
+            "Queue_ID": qid,
+            "status": "FAILED" if not dry_run else "DRY_RUN_FAIL",
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": "MissingAccountCredentials",
+        }
 
     if not dry_run:
-        google.update_status(row_num, "POSTING")
+        claim_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+        retry_tag = " | retry=1" if "retry=1" in (row.get("Log") or "") else ""
+        google.update_status(row_num, "POSTING", "", f"Claimed at {claim_ts}{retry_tag}")
 
     dbx_folder = f"/argus_temp/{qid}"
     try:
@@ -430,22 +522,30 @@ def process_row(
                 if cover_url:
                     head_thumb = httpx.head(cover_url, timeout=15.0, follow_redirects=True)
                     head_thumb.raise_for_status()
-                me = ig.check_token(acct)
+                ig.check_token(acct)
                 return {
                     "Queue_ID": qid,
                     "status": "DRY_RUN_OK",
-                    "ig_username": me.get("username") or acct["ig_user_id"],
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
                 }
 
             published_id = ig.publish_reel(acct, video_url, row.get("Caption") or "", cover_url=cover_url)
             ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
             google.update_status(row_num, "POSTED", published_id, f"Published at {ts}")
-            return {"Queue_ID": qid, "status": "POSTED", "ig_media_id": published_id}
+            return {
+                "Queue_ID": qid,
+                "status": "POSTED",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
     except Exception as exc:
-        clean_err = sanitize_error(exc, secrets)
         if not dry_run:
-            google.update_status(row_num, "FAILED", "", clean_err)
-        return {"Queue_ID": qid, "status": "FAILED" if not dry_run else "DRY_RUN_FAIL", "error": clean_err}
+            google.update_status(row_num, "FAILED", "", sanitize_error(exc, secrets))
+        return {
+            "Queue_ID": qid,
+            "status": "FAILED" if not dry_run else "DRY_RUN_FAIL",
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": public_error_summary(exc),
+        }
     finally:
         try:
             dropbox.delete_folder(dbx_folder)
@@ -469,8 +569,12 @@ def run_worker(dry_run: bool = False) -> list[dict[str, Any]]:
     secrets = collect_known_secrets(accounts)
 
     all_rows = google.read_rows()
+    recovered: list[dict[str, Any]] = []
+    if not dry_run:
+        recovered = recover_stale_locks(all_rows, google, ig, accounts, secrets)
+
     due_rows = select_due_rows(all_rows, include_future_for_dry_run=dry_run)
-    if not due_rows:
+    if not due_rows and not recovered:
         print("No due QUEUED rows found.")
         return []
 
@@ -484,10 +588,11 @@ def run_worker(dry_run: bool = False) -> list[dict[str, Any]]:
             out.append(process_row(item, google, dropbox, ig, accounts, secrets, dry_run=dry_run))
         return out
 
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_ACCOUNTS, len(by_account))) as pool:
-        for batch_res in pool.map(_run_account_batch, by_account.values()):
-            results.extend(batch_res)
+    results: list[dict[str, Any]] = list(recovered)
+    if by_account:
+        with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_ACCOUNTS, len(by_account))) as pool:
+            for batch_res in pool.map(_run_account_batch, by_account.values()):
+                results.extend(batch_res)
 
     print("WORKER_RESULTS:", json.dumps(results))
     return results
